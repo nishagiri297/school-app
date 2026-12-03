@@ -1,34 +1,57 @@
-// Run ONCE: go run ./cmd/seedadmin
 package main
 
 import (
-	"database/sql"
-	"fmt"
+	"html/template"
 	"log"
-
-	"github.com/go-sql-driver/mysql"
-	"golang.org/x/crypto/bcrypt"
+	"net/http"
+	"time"
 )
 
+var tpl = template.Must(
+	template.New("").Funcs(template.FuncMap{
+		"inc": func(i int) int { return i + 1 },
+	}).ParseGlob("templates/*.html"))
+
 func main() {
-	db, err := sql.Open("mysql", "root:@tcp(127.0.0.1:3306)/db_school?charset=utf8mb4")
-	if err != nil {
-		log.Fatal(err)
-	}
+	connectDB()
 	defer db.Close()
+	go cleanupSessions()
 
-	hash, err := bcrypt.GenerateFromPassword([]byte("admin123"), bcrypt.DefaultCost) // $2a$10$...
-	if err != nil {
-		log.Fatal(err)
-	}
+	mux := http.NewServeMux()
 
-	_, err = db.Exec("INSERT INTO users (username, password, role) VALUES (?, ?, ?)",
-		"admin", string(hash), "admin")
-	if me, ok := err.(*mysql.MySQLError); ok && me.Number == 1062 {
-		fmt.Println("The admin account already exists. Nothing to do.")
-		return
-	} else if err != nil {
-		log.Fatal(err)
+	// Public pages
+	mux.HandleFunc("/login", loginHandler)
+	mux.HandleFunc("/logout", logoutHandler)
+	mux.HandleFunc("POST /api/login", apiLoginHandler)
+
+	// Any logged-in user
+	mux.HandleFunc("GET /{$}", requireLogin(indexHandler))
+	mux.HandleFunc("/create", requireLogin(createHandler))
+	mux.HandleFunc("/edit", requireLogin(editHandler))
+	mux.HandleFunc("GET /api-demo", requireLogin(apiDemoHandler))
+
+	// Admins only
+	mux.HandleFunc("POST /delete", requireAdmin(deleteHandler)) // POST only
+	mux.HandleFunc("/users", requireAdmin(usersHandler))
+
+	// JSON API (answers 401/403 as JSON instead of redirecting)
+	mux.HandleFunc("GET /api/me", apiRequireLogin(apiMeHandler))
+	mux.HandleFunc("POST /api/logout", apiRequireLogin(apiLogoutHandler))
+	mux.HandleFunc("GET /api/majors", apiRequireLogin(apiListMajors))
+	mux.HandleFunc("GET /api/students", apiRequireLogin(apiListStudents))
+	mux.HandleFunc("GET /api/students/{id}", apiRequireLogin(apiGetStudent))
+	mux.HandleFunc("POST /api/students", apiRequireLogin(apiCreateStudent))
+	mux.HandleFunc("PUT /api/students/{id}", apiRequireLogin(apiUpdateStudent))
+	mux.HandleFunc("DELETE /api/students/{id}", apiRequireAdmin(apiDeleteStudent))
+
+	srv := &http.Server{
+		Addr:              ":8080",
+		Handler:           securityHeaders(limitBody(mux)),
+		ReadHeaderTimeout: 5 * time.Second, // slow clients cannot hold a connection open forever
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
-	fmt.Println("Admin account created. Username: admin, Password: admin123.")
+	log.Println("Server running at http://localhost:8080")
+	log.Fatal(srv.ListenAndServe())
 }
